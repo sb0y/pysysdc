@@ -3,7 +3,7 @@
 
 Python3.5+ sd-bus adapter which allows to manage services, publish and call methods, natively control systemd units.
 
-Tested on Ubuntu 16.04 and Ubuntu 20.04.
+Tested on Ubuntu 16.04, Ubuntu 20.04 and Ubuntu 24.04.
 
 ## Idea
 If you are orchestrating a large number of services on a Linux system, you have to run the command `service` or `systemctl` quite frequently.
