@@ -1,8 +1,11 @@
-#/bin/bash
+#!/bin/bash
 
 if [[ -z "${BUILD_BUILDNUMBER}" ]];
 then
-	BUILD_BUILDNUMBER=$(grep "semver:" azure-pipelines.yml | awk '{ print $2 }')
+	# local build: version from the latest tag (v2.0.9 -> 2.0.9), debian revision "local"
+	LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null)
+	BUILD_BUILDNUMBER="${LAST_TAG#v}"
+	BUILD_BUILDNUMBER="${BUILD_BUILDNUMBER:-0.0.0}-local"
 fi
 
 PYT_VERSION=`echo $BUILD_BUILDNUMBER | sed 's/\-.*$//'`
