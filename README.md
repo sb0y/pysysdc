@@ -1,16 +1,18 @@
-# pysysdc [![Travis Build Status](https://app.travis-ci.com/sb0y/pysysdc.svg?branch=main)](https://app.travis-ci.com/sb0y/pysysdc) ![Github Actions Status](https://github.com/sb0y/pysysdc/actions/workflows/python-publish.yml/badge.svg)
+# pysysdc ![Github Actions Status](https://github.com/sb0y/pysysdc/actions/workflows/python-publish.yml/badge.svg)
 
 
-Python3.5+ sd-bus adapter which allows to manage services, publish and call methods, natively control systemd units.
+An sd-bus adapter for Python 3.5+ that lets you manage services, publish and call D-Bus methods, and control systemd units natively.
 
 Tested on Ubuntu 16.04, Ubuntu 20.04 and Ubuntu 24.04.
 
-## Idea
-If you are orchestrating a large number of services on a Linux system, you have to run the command `service` or `systemctl` quite frequently.
-If you want to do this programmatically, you have to start the process in most cases with a shell (to parse `systemctl` commands arguments) which sometimes may lead you to arguments symbols escaping.
+Prebuilt wheels on PyPI require glibc 2.24 or newer and a recent `pip`. On older systems, such as Ubuntu 16.04, `pip` builds the package from source (see [How to compile](#how-to-compile)), or you can install the DEB package (see [How to build DEB package](#how-to-build-deb-package)).
 
-What will do the `systemctl restart nginx.service` command in the end? This command will send message over SD-Bus to systemd daemon (PID 1) which will restart `nginx` service.
-What if it is possible to send the message to systemd through the SD-Bus directly from Python? What if the same mechanism can be used for IPC?
+## Idea
+If you orchestrate a large number of services on a Linux system, you have to run `service` or `systemctl` quite often.
+To do this programmatically, in most cases you have to spawn a process through a shell (to parse the `systemctl` arguments), which may force you to escape special characters in the arguments.
+
+What does the `systemctl restart nginx.service` command actually do? It sends a message over D-Bus to the systemd daemon (PID 1), which restarts the `nginx` service.
+What if you could send that message to systemd over D-Bus directly from Python? And what if the same mechanism could be used for IPC?
 
 ## How to compile
 ```
@@ -20,7 +22,7 @@ python3 ./setup.py build
 ```
 
 ## How to build DEB package
-Just run `build.sh` and make sure you installed `fakeroot` package.
+Run `build.sh`. Make sure the `fakeroot` package is installed.
 ```
 sudo apt update
 sudo apt install fakeroot python3-setuptools python3-stdeb python3-all-dev libsystemd-dev
@@ -28,37 +30,37 @@ sudo apt install fakeroot python3-setuptools python3-stdeb python3-all-dev libsy
 ```
 
 ## How to use
-For example you can reload `nginx` service in the following way:
+For example, you can reload the `nginx` service like this:
 ```python
 import pysysdc.systemctl as systemctl
 
 systemctl(svc="nginx", action="reload")
 ```
 
-All supported unit methods can be found [here](https://github.com/sb0y/pysysdc/blob/main/pysysdc/unit.py#L32).
+All supported actions are listed [here](https://github.com/sb0y/pysysdc/blob/main/pysysdc/systemctl.py#L8).
 
-It's also possible to set your hostname through this library without any subprocess spawn, configuration editing and etc:
-```python3
+You can also set the hostname without spawning a subprocess, editing configuration files, etc.:
+```python
 from pysysdc.methods import Methods
 
 Methods.set_pretty_hostname("myhostname")
 ```
-or reboot your machine
-```python3
+Or reboot the machine:
+```python
 from pysysdc.methods import Methods
 
 Methods.machine_reboot()
 ```
-see other implemented systemd methods [here](https://github.com/sb0y/pysysdc/blob/ffa3b75bb782efdb167980a3a52b4ae4ec96ca0d/pysysdc/methods.py#L16).
+See the other implemented systemd methods [here](https://github.com/sb0y/pysysdc/blob/main/pysysdc/methods.py).
 
-Also you can publish method in you service.
+You can also publish a method in your own service:
 ```python
 from pysysdc.sdbus import SDServer
 
 token_data = "Zm9yaDhhOWViZWJjMjYxZmU1MTVlOTlhNjczMWE3NWQ3N2ZiOjoyMDQ3NzY6Omh0dHA6Ly9yZWdpb25zZWZmZWN0aXZlLmNvbS86Ojo6MTUxMDczMjE6OjY2NDcxNDo6MDo6MTo6MTo6OjowOjpkZWZhdWx0Ojow"
 def token(arg: str) -> tuple:
 	print("Hello from handler token().")
-	print("Function runned with argument: '%s'." % arg)
+	print("Function called with argument: '%s'." % arg)
 	return True, token_data
 
 def config(mode: str, data: str) -> tuple:
@@ -88,7 +90,7 @@ sd = SDServer(
 sd.listen() # blocking
 ```
 
-and call it from another program
+and call it from another program:
 
 ```python
 from pysysdc.sdbus import SDClient
