@@ -85,7 +85,7 @@ inline variant_state_t variant_get_state(variant_t variant)
 
 inline int64_t variant_get_int(variant_t variant)
 {
-	assert(variant_get_state(variant) != variant_state_is_int);
+	assert(variant_get_state(variant) == variant_state_is_int);
 	return variant.variant.v_int;
 }
 
@@ -101,6 +101,6 @@ inline int variant_is_str(variant_t variant)
 
 inline const char* variant_get_str(variant_t variant)
 {
-	assert(!variant_is_str(variant));
+	assert(variant_is_str(variant));
 	return variant.variant.v_str;
 }

@@ -41,9 +41,9 @@ int run_python_func(const char *args_fmt, void *func, char **args, variant_array
 {
 	int c_ret_code = -1;
 
-	assert(func == NULL);
-	assert(args == NULL);
-	assert(results == NULL);
+	assert(func != NULL);
+	assert(args != NULL);
+	assert(results != NULL);
 
 	PyGILState_STATE gstate = PyGILState_Ensure();
 		if(py_signals_need_iterrupt())
@@ -56,7 +56,14 @@ int run_python_func(const char *args_fmt, void *func, char **args, variant_array
 		parse_args(args_fmt, args, PyTuple_Size(py_func_args), py_func_args);
 
 		PyObject *call_res = PyObject_CallObject((PyObject*)func, py_func_args);
-		if(call_res)
+		if(call_res && !PyTuple_Check(call_res))
+		{
+			/* PyTuple_Size() on a non-tuple would leave a pending SystemError; report clearly instead */
+			PyErr_Format(PyExc_TypeError, "pysysdc: method handler must return a tuple, got '%s'",
+				Py_TYPE(call_res)->tp_name);
+			PyErr_PrintEx(0);
+			PyErr_Clear();
+		} else if(call_res)
 		{
 			Py_ssize_t call_res_size = PyTuple_Size(call_res);
 			if(call_res_size > 0)
@@ -86,18 +93,30 @@ int run_python_func(const char *args_fmt, void *func, char **args, variant_array
 						}
 					}
 				}
+				/*
+				 * Conversion errors (PyLong_AsLong on a non-int code, int overflow, unencodable
+				 * string) must not stay pending: the caller already gets a wrong-type error reply.
+				 */
+				if(PyErr_Occurred())
+					PyErr_Clear();
 			}
 		} else {
-			if(PyErr_Occurred()) 
+			if(PyErr_Occurred())
 			{
-				//PyErr_Print();
-				//PyErr_PrintEx(0);
-				PyErr_PrintEx(1);
-				PyErr_Clear();
+				/*
+				 * Ctrl+C (KeyboardInterrupt) or sys.exit() inside a handler: keep it set,
+				 * listen() stops and re-raises it to its caller. Other exceptions are only
+				 * printed, the caller gets an error reply and the server keeps working.
+				 */
+				if(!PyErr_ExceptionMatches(PyExc_KeyboardInterrupt) && !PyErr_ExceptionMatches(PyExc_SystemExit))
+				{
+					PyErr_PrintEx(1);
+					PyErr_Clear();
+				}
 			}
 		}
 		Py_XDECREF(call_res);
-		//Py_XDECREF(py_func_args);
+		Py_XDECREF(py_func_args);
 		//Py_XDECREF(py_ret_code);
 		//Py_XDECREF(func_data);
 	/* Release the thread. No Python API allowed beyond this point. */

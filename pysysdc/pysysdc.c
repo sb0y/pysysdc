@@ -12,6 +12,12 @@
 
 #define _STR_IS_EMPTY(STR)  ((!(STR) || (STR)[0]=='\0' ? 1 : 0))
 
+/* 1 if every character of sig is one of allowed */
+static int sig_consists_of(const char *sig, const char *allowed)
+{
+	return sig[strspn(sig, allowed)] == '\0';
+}
+
 static char module_docstring[] =
 	"This module provides an interface for doing vector subtraction.";
 static char service_register_docstring[] =
@@ -59,7 +65,12 @@ static char get_sd_bus_fd_docstring[] =
 
 static PyObject* pysysdc_deinit_client(PyObject *self, PyObject *args)
 {
-	deinit_client();
+	/* closes the shared client bus: must not run while another thread is using it */
+	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
+		deinit_client();
+		client_bus_unlock();
+	Py_END_ALLOW_THREADS
 	Py_RETURN_TRUE;
 }
 
@@ -114,7 +125,21 @@ static PyObject* pysysdc_service_register(PyObject *self, PyObject *args)
 		|| _STR_IS_EMPTY(input_sig))
 	{
 		PyErr_SetString(PyExc_AttributeError, "service_register() is called without required arguments");
-		Py_RETURN_NONE;
+		return NULL;
+	}
+
+	/* the handler receives only string arguments and can return only int/string values */
+	if(!sig_consists_of(input_sig, "s"))
+	{
+		PyErr_Format(PyExc_ValueError,
+			"service_register(): input_sig '%s' is not supported, only string arguments ('s') are allowed", input_sig);
+		return NULL;
+	}
+	if(!sig_consists_of(output_sig, "is"))
+	{
+		PyErr_Format(PyExc_ValueError,
+			"service_register(): output_sig '%s' is not supported, only 'i' and 's' are allowed", output_sig);
+		return NULL;
 	}
 
 	if(python_method)
@@ -122,7 +147,7 @@ static PyObject* pysysdc_service_register(PyObject *self, PyObject *args)
 		if(!PyCallable_Check(python_method))
 		{
 			PyErr_SetString(PyExc_AttributeError, "service_register() argument `python_method` must be callable");
-			Py_RETURN_NONE;
+			return NULL;
 		}
 
 		Py_INCREF(python_method);
@@ -176,6 +201,9 @@ static PyObject* pysysdc_get_sd_bus_fd(PyObject *self, PyObject *args)
 static PyObject* pysysdc_listen(PyObject *self, PyObject *args)
 {
 	int ret = listen();
+	/* e.g. KeyboardInterrupt from Ctrl+C when listen() runs in the main thread */
+	if(PyErr_Occurred())
+		return NULL;
 	return Py_BuildValue("i", ret);
 }
 
@@ -194,7 +222,9 @@ static PyObject* pysysdc_unit_control(PyObject *self, PyObject *args)
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		sd_ret = unit_control(unit_name, action, &return_data);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 	
 	cmd_ret = Py_BuildValue("s", return_data);
@@ -202,7 +232,7 @@ static PyObject* pysysdc_unit_control(PyObject *self, PyObject *args)
 	if(return_data)
 		free(return_data);
 	
-	return PyTuple_Pack(2, sd_ret ? Py_True : Py_False, cmd_ret);
+	return Py_BuildValue("(NN)", PyBool_FromLong(sd_ret), cmd_ret);
 }
 
 static PyObject* pysysdc_send(PyObject *self, PyObject *args)
@@ -241,10 +271,25 @@ static PyObject* pysysdc_send(PyObject *self, PyObject *args)
 		|| _STR_IS_EMPTY(input_sig) || _STR_IS_EMPTY(output_sig))
 	{
 		PyErr_SetString(PyExc_AttributeError, "send() is called without required arguments");
-		Py_RETURN_NONE;
+		return NULL;
+	}
+
+	/* the call always passes exactly first_arg and second_arg as strings */
+	if(!sig_consists_of(input_sig, "s") || strlen(input_sig) > 2)
+	{
+		PyErr_Format(PyExc_ValueError,
+			"send(): input_sig '%s' is not supported, only 's' or 'ss' (up to two string arguments) are allowed", input_sig);
+		return NULL;
+	}
+	if(!sig_consists_of(output_sig, "is"))
+	{
+		PyErr_Format(PyExc_ValueError,
+			"send(): output_sig '%s' is not supported, only 'i' and 's' are allowed", output_sig);
+		return NULL;
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		sd_ret = client(
 			svc_name,
 			path,
@@ -256,6 +301,7 @@ static PyObject* pysysdc_send(PyObject *self, PyObject *args)
 			second_arg,
 			&return_data
 		);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
 	if(sd_ret < 0)
@@ -269,7 +315,7 @@ static PyObject* pysysdc_send(PyObject *self, PyObject *args)
 		PyErr_SetString(PyExc_AttributeError, "First return argument must be int return code.");
 		if(variant_array_is_allocated(return_data))
 			variant_array_free(return_data);
-		Py_RETURN_NONE;
+		return NULL;
 	}
 
 	size_t py_return_tuple_sz = variant_array_get_size(return_data) + 1; // return data size + sd_ret
@@ -279,7 +325,7 @@ static PyObject* pysysdc_send(PyObject *self, PyObject *args)
 
 	if(variant_array_is_allocated(return_data))
 	{
-		for(size_t i = 0, j = 1; py_return_tuple_sz > i; ++i, ++j)
+		for(size_t i = 0, j = 1; variant_array_get_size(return_data) > i; ++i, ++j)
 		{
 			switch(variant_get_state(return_data.variants[i]))
 			{
@@ -294,6 +340,9 @@ static PyObject* pysysdc_send(PyObject *self, PyObject *args)
 					);
 				break;
 				default:
+					/* empty slot: PyTuple_New leaves NULL there, which crashes on access */
+					Py_INCREF(Py_None);
+					PyTuple_SetItem(py_return_tuple, j, Py_None);
 				break;
 			}
 		}
@@ -318,7 +367,9 @@ static PyObject* pysysdc_unit_enable(PyObject *self, PyObject *args)
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		ret = unit_enable(unit_name, return_data);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
 	py_return_data = Py_BuildValue("(sss)", return_data[0], return_data[1], return_data[2]);
@@ -329,7 +380,7 @@ static PyObject* pysysdc_unit_enable(PyObject *self, PyObject *args)
 			free(return_data[i]);
 	}
 
-	return PyTuple_Pack(2, ret ? Py_True : Py_False, py_return_data);
+	return Py_BuildValue("(NN)", PyBool_FromLong(ret), py_return_data);
 }
 
 static PyObject* pysysdc_unit_disable(PyObject *self, PyObject *args)
@@ -345,7 +396,9 @@ static PyObject* pysysdc_unit_disable(PyObject *self, PyObject *args)
 		return NULL;
 	}
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		ret = unit_disable(unit_name, return_data);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
 	py_return_data = Py_BuildValue("(sss)", return_data[0], return_data[1], return_data[2]);
@@ -356,7 +409,7 @@ static PyObject* pysysdc_unit_disable(PyObject *self, PyObject *args)
 			free(return_data[i]);
 	}
 
-	return PyTuple_Pack(2, ret ? Py_True : Py_False, py_return_data);
+	return Py_BuildValue("(NN)", PyBool_FromLong(ret), py_return_data);
 }
 
 static PyObject* pysysdc_unit_mask(PyObject *self, PyObject *args)
@@ -372,7 +425,9 @@ static PyObject* pysysdc_unit_mask(PyObject *self, PyObject *args)
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		ret = unit_mask(unit_name, return_data);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
 	py_return_data = Py_BuildValue("(sss)", return_data[0], return_data[1], return_data[2]);
@@ -383,7 +438,7 @@ static PyObject* pysysdc_unit_mask(PyObject *self, PyObject *args)
 			free(return_data[i]);
 	}
 	
-	return PyTuple_Pack(2, ret ? Py_True : Py_False, py_return_data);
+	return Py_BuildValue("(NN)", PyBool_FromLong(ret), py_return_data);
 }
 
 static PyObject* pysysdc_unit_unmask(PyObject *self, PyObject *args)
@@ -399,7 +454,9 @@ static PyObject* pysysdc_unit_unmask(PyObject *self, PyObject *args)
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		ret = unit_unmask(unit_name, return_data);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 	
 	py_return_data = Py_BuildValue("(sss)", return_data[0], return_data[1], return_data[2]);
@@ -410,7 +467,7 @@ static PyObject* pysysdc_unit_unmask(PyObject *self, PyObject *args)
 			free(return_data[i]);
 	}
 
-	return PyTuple_Pack(2, ret ? Py_True : Py_False, py_return_data);
+	return Py_BuildValue("(NN)", PyBool_FromLong(ret), py_return_data);
 }
 
 static PyObject* pysysdc_unit_status(PyObject *self, PyObject *args)
@@ -427,7 +484,9 @@ static PyObject* pysysdc_unit_status(PyObject *self, PyObject *args)
 	}
 	
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		ret = unit_status(unit_name, return_data);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
 	py_return_data = Py_BuildValue(
@@ -443,7 +502,7 @@ static PyObject* pysysdc_unit_status(PyObject *self, PyObject *args)
 			free(return_data[i]);
 	}
 
-	return PyTuple_Pack(2, ret ? Py_True : Py_False, py_return_data);
+	return Py_BuildValue("(NN)", PyBool_FromLong(ret), py_return_data);
 }
 
 static PyObject* pysysdc_set_hostname(PyObject *self, PyObject *args)
@@ -454,19 +513,21 @@ static PyObject* pysysdc_set_hostname(PyObject *self, PyObject *args)
 
 	if(!PyArg_ParseTuple(args, "s|s", &method, &value))
 	{
-		Py_RETURN_FALSE;
+		return NULL;
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		r = set_hostname(method, value);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
 	if(!r)
 	{
-		return Py_False;
+		Py_RETURN_FALSE;
 	}
 
-	return Py_True;
+	Py_RETURN_TRUE;
 }
 
 static PyObject* pysysdc_get_hostname(PyObject *self, PyObject *args)
@@ -478,11 +539,13 @@ static PyObject* pysysdc_get_hostname(PyObject *self, PyObject *args)
 
 	if(!PyArg_ParseTuple(args, "s", &attr))
 	{
-		return Py_False;
+		return NULL;
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		r = get_hostname(attr, &ret);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
 	py_ret = Py_BuildValue("s", ret);
@@ -491,7 +554,7 @@ static PyObject* pysysdc_get_hostname(PyObject *self, PyObject *args)
 		free(ret);
 	}
 
-	return PyTuple_Pack(2, r ? Py_True : Py_False, py_ret);
+	return Py_BuildValue("(NN)", PyBool_FromLong(r), py_ret);
 }
 
 static PyObject* pysysdc_machine_reboot(PyObject *self, PyObject *args)
@@ -499,26 +562,32 @@ static PyObject* pysysdc_machine_reboot(PyObject *self, PyObject *args)
 	char *wall_message = NULL;
 	int r = 0;
 
-	PyArg_ParseTuple(args, "s", &wall_message);
+	if(!PyArg_ParseTuple(args, "s", &wall_message))
+		return NULL;
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		r = machine_reboot(wall_message);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
-	return r ? Py_True : Py_False;
+	return PyBool_FromLong(r);
 }
 
 static PyObject* pysysdc_machine_poweroff(PyObject *self, PyObject *args)
 {
 	char *wall_message = NULL;
 	int r = 0;
-	PyArg_ParseTuple(args, "s", &wall_message);
+	if(!PyArg_ParseTuple(args, "s", &wall_message))
+		return NULL;
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		r = machine_poweroff(wall_message);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
-	return r ? Py_True : Py_False;
+	return PyBool_FromLong(r);
 }
 
 static PyObject* pysysdc_set_wall_message(PyObject *self, PyObject *args)
@@ -528,14 +597,16 @@ static PyObject* pysysdc_set_wall_message(PyObject *self, PyObject *args)
 
 	if(!PyArg_ParseTuple(args, "s", &wall_message))
 	{
-		return Py_False;
+		return NULL;
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		r = set_wall_message(wall_message);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
-	return r ? Py_True : Py_False;
+	return PyBool_FromLong(r);
 }
 
 static PyObject* pysysdc_set_timezone(PyObject *self, PyObject *args)
@@ -545,24 +616,28 @@ static PyObject* pysysdc_set_timezone(PyObject *self, PyObject *args)
 
 	if(!PyArg_ParseTuple(args, "s", &timezone))
 	{
-		return Py_False;
+		return NULL;
 	}
 
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		r = set_timezone(timezone);
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 	
-	return r ? Py_True : Py_False;
+	return PyBool_FromLong(r);
 }
 
 static PyObject* pysysdc_daemon_reload(PyObject *self, PyObject *args)
 {
 	int r = 0;
 	Py_BEGIN_ALLOW_THREADS
+		client_bus_lock();
 		r = daemon_reload();
+		client_bus_unlock();
 	Py_END_ALLOW_THREADS
 
-	return r ? Py_True : Py_False;
+	return PyBool_FromLong(r);
 }
 
 /*static int clear_module(PyObject *self)
@@ -616,7 +691,7 @@ static struct PyModuleDef _coremodule = {
 
 PyMODINIT_FUNC PyInit__pysysdc(void)
 {
-	#if PY_VERSION_HEX <= 0x30502F0 // python3.5
+	#if PY_VERSION_HEX <= 0x30502F0
 	Py_InitializeEx(0);
 	if(!PyEval_ThreadsInitialized())
 	{

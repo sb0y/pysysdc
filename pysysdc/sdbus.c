@@ -26,7 +26,20 @@
 
 static dc_method *g_methods = NULL;
 static int g_methods_amount = 0;
-static int g_event_fd = 0;
+
+/*
+ * Server lifecycle. listen() usually runs in its own thread while shutdown() (deinit_server) is
+ * called from another one. deinit_server must not free the bus or the method data under a running
+ * listen(): it only requests the stop and wakes the loop via g_event_fd, and listen() itself tears
+ * the server down when it leaves the loop.
+ * These variables are accessed only with the GIL held (deinit_server is called from Python,
+ * listen() holds the GIL everywhere except epoll_wait/sd_bus_process), so no extra lock is needed.
+ */
+static int g_event_fd = -1;
+static int g_listening = 0;
+static int g_stop_requested = 0;
+
+static void server_teardown(void);
 
 void init(int methods_amount)
 {
@@ -35,6 +48,8 @@ void init(int methods_amount)
 	g_methods_amount = methods_amount;
 	if(g_methods_amount > 0)
 	{
+		g_stop_requested = 0;
+
 		//set_terminate_func(&deinit_server);
 
 		g_methods = (dc_method*)malloc(methods_amount*sizeof(dc_method));
@@ -57,7 +72,7 @@ void init(int methods_amount)
 
 static int method_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret_error)
 {
-	assert(userdata == NULL);
+	assert(userdata != NULL);
 
 	sd_bus_message *reply = NULL;
 
@@ -85,48 +100,62 @@ static int method_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret_e
 	//fprintf(stdout, "before python 1: '%s'\n", args[0]);
 	run_python_func(md->input_sig, md->method_cfunc, args, &results);
 
-	r = sd_bus_message_new_method_return(m, &reply);
-	if(!(r < 0))
+	/*
+	 * Validate the handler result against output_sig before building the reply.
+	 * results is unallocated if the handler raised or did not return a tuple,
+	 * and may be shorter than output_sig if the handler returned too few values.
+	 */
+	size_t m_ret_size = strlen(md->output_sig);
+	if(variant_array_get_size(results) < m_ret_size)
 	{
-		size_t m_ret_size = strlen(md->output_sig);
-		for(size_t i = 0; m_ret_size > i; ++i)
+		if(variant_array_is_allocated(results))
+			variant_array_free(results);
+		set_dc_error(FAILED_TO_RUN_PYTHON_FUNCTION);
+		return sd_bus_error_setf(ret_error, SD_BUS_ERROR_FAILED,
+			"Handler of method '%s' raised an exception or returned fewer than %zu values",
+			md->method_name, m_ret_size);
+	}
+
+	for(size_t i = 0; m_ret_size > i; ++i)
+	{
+		const char type = md->output_sig[i];
+		variant_t *v = &results.variants[i];
+
+		/* None (empty slot) also fails here: clients always got an error for it, keep that contract */
+		if((type == 'i' && !variant_is_int(*v)) || (type == 's' && !variant_is_str(*v))
+			|| (type != 'i' && type != 's'))
 		{
-			const char type = md->output_sig[i];
-			switch(type)
-			{
-				case 'i':
-				{
-					int tmp = -1;
-					if(variant_is_int(results.variants[i]))
-					{
-						tmp = (int)variant_get_int(results.variants[i]);
-						r = sd_bus_message_append(reply, "i", tmp);
-					}
-					break;
-				}
-				case 's':
-				{
-					const char *tmp_s = NULL;
-					if(variant_is_str(results.variants[i]))
-					{
-						tmp_s = variant_get_str(results.variants[i]);
-						if(tmp_s)
-							r = sd_bus_message_append(reply, "s", tmp_s);
-					}
-					break;
-				}
-				default:
-				break;
-			}
+			variant_array_free(results);
+			set_dc_error(FAILED_TO_RUN_PYTHON_FUNCTION);
+			return sd_bus_error_setf(ret_error, SD_BUS_ERROR_FAILED,
+				"Handler of method '%s' returned a value of wrong type at position %zu (expected '%c')",
+				md->method_name, i, type);
 		}
-		r = sd_bus_send(acquire_server_bus(), reply, NULL);
-		if(!(r < 0))
-		{
-			set_dc_error(FAILED_TO_REPLY_METHOD_RETURN);
-		}
-	} else {
+	}
+
+	r = sd_bus_message_new_method_return(m, &reply);
+	for(size_t i = 0; r >= 0 && m_ret_size > i; ++i)
+	{
+		/* types were validated above: 'i' holds int, 's' holds str */
+		if(md->output_sig[i] == 'i')
+			r = sd_bus_message_append(reply, "i", (int)variant_get_int(results.variants[i]));
+		else
+			r = sd_bus_message_append(reply, "s", variant_get_str(results.variants[i]));
+	}
+
+	/* never send a partially built reply; a negative return makes sd-bus send an error reply */
+	if(r >= 0)
+	{
+		/* NULL: send on the connection the call came from */
+		r = sd_bus_send(NULL, reply, NULL);
+	}
+
+	if(r < 0)
+	{
 		set_dc_error(FAILED_TO_REPLY_METHOD_RETURN);
 	}
+
+	sd_bus_message_unref(reply);
 
 	if(variant_array_is_allocated(results))
 	{
@@ -143,7 +172,7 @@ void init_vtable(const char *method_name, const char *method_return, const char 
 		SD_BUS_VTABLE_END
 	};
 
-	assert(g_methods == NULL);
+	assert(g_methods != NULL);
 	g_methods[index_data].method_vtable = malloc(3 * sizeof(sd_bus_vtable));
 
 	memcpy(g_methods[index_data].method_vtable, new_methods_vtable, 3 * sizeof(sd_bus_vtable));
@@ -167,82 +196,126 @@ int listen()
 {
 	dbg("listen ...");
 	int r = 0;
+	int bus_fd = -1;
+	int epoll_fd = -1;
 	struct epoll_event ev;
-	int bus_fd = sd_bus_get_fd(acquire_server_bus());
-	int epoll_fd = epoll_create1(0);
-	g_event_fd = eventfd(0, 0);
 
-	if(epoll_fd < 0)
+	/* shutdown() came before listen() started */
+	if(g_stop_requested)
 	{
-		set_dc_error(FAILED_EPOLL_CREATE);
-		return epoll_fd;
+		server_teardown();
+		return 0;
 	}
 
+	bus_fd = sd_bus_get_fd(acquire_server_bus());
 	if(bus_fd < 0)
 	{
 		set_dc_error(FAILED_TO_GET_SD_FD);
-		close(epoll_fd);
 		return bus_fd;
+	}
+
+	epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	g_event_fd = eventfd(0, EFD_CLOEXEC);
+	if(epoll_fd < 0 || g_event_fd < 0)
+	{
+		r = -errno;
+		set_dc_error(FAILED_EPOLL_CREATE);
+		goto out;
 	}
 
 	ev.events = EPOLLIN;
 	ev.data.fd = bus_fd;
-	r = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, bus_fd, &ev);
-	if(r < 0)
+	if(epoll_ctl(epoll_fd, EPOLL_CTL_ADD, bus_fd, &ev) < 0)
 	{
+		r = -errno;
 		set_dc_error(FAILED_EPOLL_CTL);
-		close(epoll_fd);
-		return r;
+		goto out;
 	}
 
-	struct epoll_event ev2;
-	ev2.events = EPOLLIN;
-	ev2.data.fd = g_event_fd;
-	r = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, g_event_fd, &ev2);
-	if(r < 0)
+	ev.events = EPOLLIN;
+	ev.data.fd = g_event_fd;
+	if(epoll_ctl(epoll_fd, EPOLL_CTL_ADD, g_event_fd, &ev) < 0)
 	{
+		r = -errno;
 		set_dc_error(FAILED_EPOLL_CTL);
-		close(epoll_fd);
-		return r;
+		goto out;
 	}
+
+	g_listening = 1;
 
 	dbg("before event loop");
-	while(is_server_bus_open())
+	while(!g_stop_requested)
 	{
 		dbg("inside event loop");
 		struct epoll_event events[10];
-		int nfds = 0;
+		/* 1s timeout: a signal delivered to another thread is still noticed below within a second */
+		int nfds = run_epoll_wait_threads(epoll_fd, events, 10, 1000);
+		int wait_errno = errno;
 
-		//nfds = epoll_wait(epoll_fd, events, 10, -1);
-		nfds = run_epoll_wait_threads(epoll_fd, events, 10, 10000);
+		if(nfds < 0 && wait_errno != EINTR)
+		{
+			r = -wait_errno;
+			set_dc_error(FAILED_TO_WAIT_BUS);
+			break;
+		}
 
-		for(int i = 0; i < nfds; i++)
+		/*
+		 * Run Python signal handlers (Ctrl+C -> KeyboardInterrupt). Only does something in the
+		 * main thread; listen() in a separate thread is not affected. The GIL is held here.
+		 * The exception is left set and pysysdc_listen() raises it.
+		 */
+		if(PyErr_CheckSignals() != 0)
+		{
+			r = -EINTR;
+			break;
+		}
+
+		if(nfds < 0)
+			continue;
+
+		for(int i = 0; i < nfds && !g_stop_requested; i++)
 		{
 			if(events[i].data.fd == bus_fd)
 			{
 				dbg("before sd_bus_process");
-				//r = sd_bus_process(acquire_server_bus(), NULL);
 				r = run_sd_bus_process_threads(acquire_server_bus());
 				dbg("after sd_bus_process");
 				if(r < 0)
 				{
 					set_dc_error(FAILED_TO_PROCESS_BUS);
-					close(epoll_fd);
-					close(g_event_fd);
-					return r;
+					goto out;
 				}
-			} else if(events[i].data.fd == g_event_fd)
-			{
-				close(epoll_fd);
-				close(g_event_fd);
-				break;
+				/*
+				 * Ctrl+C or sys.exit() inside a method handler: stop and re-raise it to the caller.
+				 * Any other leftover Python error must not stop the server: report and drop it.
+				 */
+				if(PyErr_Occurred())
+				{
+					if(PyErr_ExceptionMatches(PyExc_KeyboardInterrupt) || PyErr_ExceptionMatches(PyExc_SystemExit))
+					{
+						r = -EINTR;
+						goto out;
+					}
+					PyErr_PrintEx(0);
+					PyErr_Clear();
+				}
 			}
+			/* an event on g_event_fd means g_stop_requested is set: the while condition ends the loop */
 		}
 	}
 	dbg("after event loop");
 
-	close(g_event_fd);
-	close(epoll_fd);
+out:
+	g_listening = 0;
+	if(epoll_fd >= 0)
+		close(epoll_fd);
+	if(g_event_fd >= 0)
+		close(g_event_fd);
+	g_event_fd = -1;
+
+	/* shutdown() was requested while we were listening: the teardown is ours */
+	if(g_stop_requested)
+		server_teardown();
 
 	return r;
 }
@@ -261,6 +334,13 @@ int service_register
 {
 	int r = 0;
 
+	/* the server was already shut down (shutdown() before listen()), or a bad index */
+	if(!g_methods || method_index < 0 || method_index >= g_methods_amount || !bus)
+	{
+		set_dc_error(FAILED_TO_ADD_OBJECT_VTABLE);
+		return -EINVAL;
+	}
+
 	init_method_data(method_name, output_sig, input_sig, method_cfunc, method_index);
 	init_vtable(method_name, output_sig, input_sig, method_index, NULL);
 
@@ -274,17 +354,21 @@ int service_register
 	if (r < 0)
 	{
 		set_dc_error(FAILED_TO_ADD_OBJECT_VTABLE);
-		return r < 0 ? 0 : 1;
+		return r;
 	}
 
 	/* Take a well-known service name so that clients can find us */
 	r = sd_bus_request_name(bus, if_name, 0);
+	/* several methods may share one if_name: the name is already ours, not an error */
+	if (r == -EALREADY)
+		r = 0;
 	if (r < 0)
 	{
 		set_dc_error(FAILED_TO_ACQUIRE_SERVICE_NAME);
 	}
 
-	return r < 0 ? 0 : 1;
+	/* negative errno on failure: SDServer checks `ret < 0` and passes it to get_last_error() */
+	return r;
 }
 
 int b_client(
@@ -410,15 +494,23 @@ void deinit_client(void)
 
 void deinit_server(void)
 {
-	if(g_event_fd)
+	g_stop_requested = 1;
+
+	if(g_listening)
 	{
-		uint64_t dead_beef = 0xDEADBEEF;
-		if(write(g_event_fd, &dead_beef, sizeof(dead_beef)) > 0){;;}
-		g_event_fd = 0;
+		/* listen() is running (possibly in another thread, possibly inside sd_bus_process):
+		 * wake it up; it tears the server down itself when it leaves the loop */
+		uint64_t wake = 1;
+		if(write(g_event_fd, &wake, sizeof(wake)) > 0){;;}
+		return;
 	}
 
-	server_bus_deinit();
+	server_teardown();
+}
 
+static void server_teardown(void)
+{
+	/* slots first, while the bus they belong to is still alive */
 	for(int i = 0; g_methods && g_methods_amount > i; ++i)
 	{
 		if(g_methods[i].slot)
@@ -426,6 +518,12 @@ void deinit_server(void)
 			sd_bus_slot_unref(g_methods[i].slot);
 			g_methods[i].slot = NULL;
 		}
+	}
+
+	server_bus_deinit();
+
+	for(int i = 0; g_methods && g_methods_amount > i; ++i)
+	{
 		if(g_methods[i].method_vtable)
 		{
 			free(g_methods[i].method_vtable);

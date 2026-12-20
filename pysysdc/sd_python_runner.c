@@ -11,7 +11,7 @@
 int run_sd_bus_process_threads(sd_bus *bus)
 {
 	int r = 0;
-	assert(bus == NULL);
+	assert(bus != NULL);
 	Py_BEGIN_ALLOW_THREADS
 		r = sd_bus_process(bus, NULL);
 	Py_END_ALLOW_THREADS

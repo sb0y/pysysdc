@@ -5,13 +5,13 @@ import re
 import subprocess
 
 VERSION = '1.0.0'
-with open('pysysdc/__version__.py', 'r') as f:
+with open('pysysdc/__version__.py', 'r', encoding="utf-8") as f:
 	VERSION = f.read().strip()
 
 VERSION = re.sub(r'[^0-9.]+', '', VERSION)
 
 long_description = ''
-with open('README.md', 'r') as f:
+with open('README.md', 'r', encoding="utf-8") as f:
 	long_description = f.read()
 libsystemd_ver = 'unknown'
 try:

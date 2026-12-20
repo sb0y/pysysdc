@@ -5,10 +5,14 @@
 
 #include "dc_error_handling.h"
 
-#define STRERR_SIZE 1024
+#define STRERR_SIZE 256
 
-enum dc_error_codes_t dc_error_code = DC_NO_ERROR;
-char *sd_error = NULL;
+/*
+ * Per-thread error state: calls run with the GIL released, so several threads can fail at once.
+ * A shared state mixed their messages and raced on free(sd_error).
+ */
+static __thread enum dc_error_codes_t dc_error_code = DC_NO_ERROR;
+static __thread char *sd_error = NULL;
 
 static inline const char *enum_to_str(enum dc_error_codes_t err)
 {
@@ -41,33 +45,41 @@ static inline const char *enum_to_str(enum dc_error_codes_t err)
 void set_dc_error(enum dc_error_codes_t err)
 {
 	dc_error_code = err;
-	//fprintf(stderr, "dc_error_msg %s\n", msg);
+	/* a new error without a message: a message left from an earlier error does not belong to it */
+	if(sd_error)
+	{
+		free(sd_error);
+		sd_error = NULL;
+	}
 }
 
 void set_dc_error_msg(enum dc_error_codes_t er_code, const char *err)
 {
 	dc_error_code = er_code;
-	sd_error = strdup(err);
+	if(sd_error)
+		free(sd_error);
+	/* err is sd_bus_error.message, which may be NULL (e.g. a local error on older systemd) */
+	sd_error = err ? strdup(err) : NULL;
 }
 
 char* get_last_error(int code)
 {
 	char *buf = NULL;
-	char *strerr_buf = (char*) calloc(STRERR_SIZE, sizeof(char));
+	char strerr_buf[STRERR_SIZE] = { 0 };
 	const char *dc_err_str = enum_to_str(dc_error_code);
+	size_t buf_size = 0;
 
-	strerror_r(-code, strerr_buf, STRERR_SIZE);
+	strerror_r(-code, strerr_buf, sizeof(strerr_buf));
 
-	if(sd_error == NULL)
+	buf_size = strlen(dc_err_str) + (sd_error ? strlen(sd_error) : 0) + strlen(strerr_buf) + 8;
+	buf = (char*) malloc(buf_size);
+	if(buf)
 	{
-		buf = (char*) calloc(strlen(dc_err_str)+STRERR_SIZE, sizeof(char));
-		sprintf(buf, "%s, %s", dc_err_str, strerr_buf);
-	} else {
-		buf = (char*) calloc(strlen(dc_err_str)+strlen(sd_error)+STRERR_SIZE, sizeof(char));
-		sprintf(buf, "%s, %s, %s", dc_err_str, sd_error, strerr_buf);
+		if(sd_error == NULL)
+			snprintf(buf, buf_size, "%s, %s", dc_err_str, strerr_buf);
+		else
+			snprintf(buf, buf_size, "%s, %s, %s", dc_err_str, sd_error, strerr_buf);
 	}
-
-	//free(strerr_buf);
 
 	dc_clean_error();
 

@@ -48,22 +48,15 @@ class SDBus(ABC):
 		self.validate_required(args)
 		self.validate_extra(args)
 
+	# positional order of send(); kept as is for backward compatibility (index 4 is unused legacy `method_args`)
+	send_positional_args = ("service_name", "path", "if_name", "method_name", "method_args",
+							"input_sig", "output_sig", "first_arg", "second_arg")
+
 	def merge_args(self, args: "tuple[str, tuple]", kwargs: "dict[str, tuple]") -> None:
-		def get_arg(args: list, index: int) -> str:
-			if len(args) >= index:
-				return args[index]
-			return ""
-		kwargs.update(
-			service_name=get_arg(args, 0),
-			path=get_arg(args, 1),
-			if_name=get_arg(args, 2),
-			method_name=get_arg(args, 3),
-			method_args=get_arg(args, 4),
-			input_sig=get_arg(args, 5),
-			output_sig=get_arg(args, 6),
-			first_arg=get_arg(args, 7),
-			second_arg=get_arg(args, 8)
-		)
+		# only the given positions are applied, so values set in the constructor are not wiped;
+		# positional values override keyword ones, as before
+		for key, value in zip(self.send_positional_args, args):
+			kwargs[key] = value
 
 	def validate_required(self, args: Union[tuple, dict]) -> None:
 		if isinstance(args, tuple):
@@ -138,9 +131,22 @@ class SDServer(SDBus):
 				index
 			)
 
+			# A failed method is logged but not fatal: the other methods keep being served,
+			# as before (services rely on that, e.g. one of their names may have no D-Bus policy).
 			if ret < 0:
-				logging.error("pysysdc__services_register: '%s'", pysysdc.get_last_error(ret))
-				return False
+				err = pysysdc.get_last_error(ret)
+				if err.startswith("Failed to acquire service name"):
+					# the method itself is registered and reachable through the connection's other
+					# names; only this bus name is missing (usually no "own" rule in the D-Bus policy)
+					logging.warning(
+						"pysysdc__services_register: could not acquire bus name '%s' for method '%s' (path: '%s'): '%s'",
+						method["if_name"], method["method_name"], method["path"], err
+					)
+				else:
+					logging.error(
+						"pysysdc__services_register: method '%s' (if_name: '%s', path: '%s') is not available: '%s'",
+						method["method_name"], method["if_name"], method["path"], err
+					)
 
 		return True
 
@@ -174,15 +180,12 @@ class SDClient(SDBus):
 	method_info = {}
 
 	def __init__(self, *args: Union[str, int], **kwargs: Union[str, int]) -> None:
-		if args:
-			def set_if_empty_kwargs(kwargs: Union[str, int], arg_val: Union[str, int], key: str) -> None:
-				if key not in kwargs:
-					kwargs[key] = arg_val
-			for index, key_name in {0: "service_name", 1: "path", 2: "if_name", 3: "method_name", 4: "method_return",\
-								5: "method_args", 6: "input_sig", 7: "output_sig", 8: "first_arg",\
-								9: "second_arg"}.items():
-				if len(args) >= index:
-					set_if_empty_kwargs(kwargs, args[index], key_name)
+		# positional order: service_name, path, if_name, method_name, input_sig, output_sig;
+		# keyword arguments take precedence
+		if len(args) > len(self.required_args):
+			raise TypeError("SDClient() takes at most %d positional arguments (%d given)" % (len(self.required_args), len(args)))
+		for key_name, value in zip(self.required_args, args):
+			kwargs.setdefault(key_name, value)
 
 		self.enable_backward_compability(kwargs)
 		#print(kwargs)
@@ -211,13 +214,15 @@ class SDClient(SDBus):
 			self.method_info.get("second_arg", "")
 		)
 
+		# get_last_error() clears the error, so it is read once here and handed to SDReply
+		err = None
 		if ret[0] < 0:
 			err = pysysdc.get_last_error(ret[0])
 			logging.error("pysysdc send: '%s'", err)
 
 		logging.debug("pysysdc send: '%s'", ret)
 
-		return SDReply(ret)
+		return SDReply(ret, strerr=err)
 
 	def unit_restart(self, unit_name: str) -> SDReply:
 		return SDReply(pysysdc.unit_control(unit_name, "RestartUnit"))

@@ -1,5 +1,5 @@
-from pysysdc.sdbus import SDClient
 import logging
+from pysysdc.sdbus import SDClient, SDReply
 
 class SDMethods(object):
 	@staticmethod
@@ -43,27 +43,48 @@ class SDMethods(object):
 class Methods(SDMethods):
 	
 	@staticmethod
-	def get_token():
+	def get_token() -> tuple:
 		array = [None, None, None]
 		token_array = [None, None]
 		
 		try:
-			sd = SDClient(service_name="dc.cloud.auth", path="/dc/cloud/auth", if_name="dc.cloud.auth", method_name="Token", method_args="s", method_return="is", output_sig="is")
+			sd = SDClient(
+				service_name="dc.cloud.auth",
+				path="/dc/cloud/auth",
+				if_name="dc.cloud.auth",
+				method_name="Token",
+				input_sig="s",
+				output_sig="is"
+			)
 			array = sd.send()
 			if array[1]:
 				token_array[0], token_array[1] = array[1].split(',')
 		except Exception as e:
-				logging.error("Pysysdc:: Get token exception ocurred")
+				logging.error("Pysysdc::methods: Get token exception ocurred")
 				logging.exception(e)
 		return (array[0], token_array[0], array[2], token_array[1])
 
 	@staticmethod
-	def token_fetch():
-		sd = SDClient(service_name="dc.cloud.auth", path="/dc/cloud/auth", if_name="dc.cloud.auth", method_name="Token", method_args="s", method_return="is", output_sig="is")
+	def token_fetch() -> SDReply:
+		sd = SDClient(
+			service_name="dc.cloud.auth",
+			path="/dc/cloud/auth",
+			if_name="dc.cloud.auth",
+			method_name="Token",
+			input_sig="s",
+			output_sig="is"
+		)
 		return sd.send(first_arg="refetch")
 
 	@staticmethod
-	def token_false():
-		sd = SDClient(service_name="dc.cloud.auth", path="/dc/cloud/auth", if_name="dc.cloud.auth", method_name="Token", method_args="s", method_return="is", output_sig="is")
+	def token_false() -> SDReply:
+		sd = SDClient(
+			service_name="dc.cloud.auth",
+			path="/dc/cloud/auth",
+			if_name="dc.cloud.auth",
+			method_name="Token",
+			input_sig="s",
+			output_sig="is"
+		)
 		return sd.send(first_arg="tokenfalse")
 

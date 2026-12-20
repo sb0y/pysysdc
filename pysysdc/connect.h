@@ -22,3 +22,7 @@ void client_bus_deinit(void);
 
 sd_bus* bus_open(void);
 void bus_close(sd_bus**);
+
+/* serialize all client-bus operations; call with the GIL released */
+void client_bus_lock(void);
+void client_bus_unlock(void);
